@@ -37,6 +37,10 @@ type DataStore interface {
 	AddSkippedErroneousTick(tick uint32) error
 }
 
+// Without last processed tick we start some ticks before the latest one, because the data of the latest ticks (especially
+// transactions) might not be complete yet.
+const startDistance = 1000
+
 type Metrics interface {
 	SetSourceTick(epoch uint32, tick uint32)
 	SetProcessedTransactionsTick(epoch uint32, tick uint32)
@@ -62,7 +66,7 @@ type TickProcessor struct {
 
 type Config struct {
 	Name               string // used for logging
-	StartAtLatest      bool   // start at the latest tick, if there is no last processed tick
+	StartAtLatest      bool   // start close to the latest tick, if there is no last processed tick
 	SyncTransactions   bool
 	SyncTickData       bool
 	SkipTicks          bool
@@ -105,28 +109,37 @@ func (p *TickProcessor) Synchronize() {
 func (p *TickProcessor) sync() error {
 	ctx := context.Background()
 	status, err := p.archiveClient.GetStatus(ctx)
+	if errors.Is(err, domain.ErrTickNotReady) { // expected. try again later
+		log.Printf("[%s] Waiting: %v", p.name, err)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("getting source status: %w", err)
 	}
-
-	err = p.dataStore.SetSourceStatus(removePreviousEpochs(status)) // store for rpc clients
-	if err != nil {
-		return fmt.Errorf("storing status: %w", err)
-	}
-
 	p.processingMetrics.SetSourceTick(status.Epoch, status.Tick)
-
-	// wait a bit to allow latest tick to sync
-	time.Sleep(p.elasticQueryDelay)
 
 	tick, err := p.dataStore.GetLastProcessedTick()
 	if err != nil {
 		return fmt.Errorf("get last processed tick: %w", err)
 	}
+	if status.Tick < tick {
+		// Can happen after switching the source or if the source lost data. The served status must not go backwards.
+		log.Printf("[%s] Waiting: source tick [%d] is behind last processed tick [%d].", p.name, status.Tick, tick)
+		return nil
+	}
+
+	err = p.dataStore.SetSourceStatus(removeOldEpochs(status)) // store for rpc clients
+	if err != nil {
+		return fmt.Errorf("storing status: %w", err)
+	}
+
+	// wait a bit to allow latest tick to sync
+	time.Sleep(p.elasticQueryDelay)
+
 	if tick == 0 && p.startAtLatest && status.Tick > 0 {
 		if p.startTick == 0 { // keep until it is processed. Otherwise, we could chase the latest tick forever.
-			p.startTick = status.Tick
-			log.Printf("[%s] No last processed tick. Starting at latest tick [%d].", p.name, p.startTick)
+			p.startTick = max(status.InitialTick, status.Tick-min(status.Tick, startDistance), 1)
+			log.Printf("[%s] No last processed tick. Starting at tick [%d].", p.name, p.startTick)
 		}
 		tick = p.startTick - 1
 	}
@@ -158,18 +171,19 @@ func (p *TickProcessor) sync() error {
 	return nil
 }
 
-func removePreviousEpochs(status *domain.Status) *domain.Status {
-	var thisEpoch = make([]*domain.TickInterval, 0)
+// removeOldEpochs keeps the previous epoch because it could be missing in elastic for some time after an epoch change.
+func removeOldEpochs(status *domain.Status) *domain.Status {
+	var latestEpochs = make([]*domain.TickInterval, 0)
 	for _, interval := range status.TickIntervals {
-		if status.Epoch == interval.Epoch {
-			thisEpoch = append(thisEpoch, interval)
+		if interval.Epoch+1 >= status.Epoch {
+			latestEpochs = append(latestEpochs, interval)
 		}
 	}
 	return &domain.Status{
 		Epoch:         status.Epoch,
 		Tick:          status.Tick,
 		InitialTick:   status.InitialTick,
-		TickIntervals: thisEpoch,
+		TickIntervals: latestEpochs,
 	}
 }
 
@@ -260,7 +274,7 @@ func (p *TickProcessor) processTick(ctx context.Context, tick uint32) error {
 
 func (p *TickProcessor) handleTickMismatch(tick uint32) error {
 	if p.skipErroneousTicks {
-		log.Printf("[WARN] skipping tick [%d].", tick)
+		log.Printf("[WARN] [%s] skipping tick [%d].", p.name, tick)
 		err := p.dataStore.AddSkippedErroneousTick(tick)
 		if err != nil {
 			return fmt.Errorf("trying to store skipped tick: %w", err)
@@ -295,12 +309,12 @@ func (p *TickProcessor) verifyTickData(ctx context.Context, tick uint32, archive
 
 	if !match {
 		if elasticTd == nil { // typical case
-			log.Printf("Tick data mismatch for tick [%d]. Missing in Elastic.", tick)
+			log.Printf("[%s] Tick data mismatch for tick [%d]. Missing in Elastic.", p.name, tick)
 		} else if archiveTd == nil { // typical case
-			log.Printf("Tick data mismatch for tick [%d]. Missing in Archiver.", tick)
+			log.Printf("[%s] Tick data mismatch for tick [%d]. Missing in Archiver.", p.name, tick)
 		} else { // complicated data mismatch
-			log.Printf("Tick data mismatch for tick [%d]. Elastic: [%v]. Archiver: [%v]",
-				tick, elasticDebugString(elasticTd), archiveDebugString(archiveTd))
+			log.Printf("[%s] Tick data mismatch for tick [%d]. Elastic: [%v]. Archiver: [%v]",
+				p.name, tick, elasticDebugString(elasticTd), archiveDebugString(archiveTd))
 		}
 	}
 
@@ -343,12 +357,12 @@ func (p *TickProcessor) verifyTickTransactions(ctx context.Context, tick uint32,
 	difference := util.Difference(util.ToSet(archiverTransactions), util.ToSet(elasticTransactions))
 	if len(difference) > 0 { // transactions do not match
 		if p.skipErroneousTicks { // verbose log only if we skip ticks
-			log.Printf("Transaction mismatch for tick [%d].", tick)
+			log.Printf("[%s] Transaction mismatch for tick [%d].", p.name, tick)
 			log.Printf("Source: %v", tickData)
 			log.Printf("Elastic: %v", elasticTransactions)
 		} else {
-			log.Printf("Transaction mismatch for tick [%d]. Count: source [%d], elastic [%d].",
-				tick, len(archiverTransactions), len(elasticTransactions))
+			log.Printf("[%s] Transaction mismatch for tick [%d]. Count: source [%d], elastic [%d].",
+				p.name, tick, len(archiverTransactions), len(elasticTransactions))
 		}
 		return false, nil // return mismatch
 	}

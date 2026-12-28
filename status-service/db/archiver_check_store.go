@@ -40,12 +40,9 @@ func (s *ArchiverCheckStore) SetLastProcessedTick(tick uint32) error {
 	return s.store.setUint32(archiverCheckLastProcessedTickKey, tick)
 }
 
-func (s *ArchiverCheckStore) AddSkippedErroneousTick(tick uint32) error {
-	return s.store.AddSkippedErroneousTick(tick)
-}
-
 // The following values are part of the served status and must not be changed by the check.
 
+func (s *ArchiverCheckStore) AddSkippedErroneousTick(uint32) error       { return nil } // logged by the processor
 func (s *ArchiverCheckStore) SetProcessingEpoch(uint32) error            { return nil }
 func (s *ArchiverCheckStore) SetCurrentIntervalInitialTick(uint32) error { return nil }
 func (s *ArchiverCheckStore) SetSourceStatus(*domain.Status) error       { return nil }

@@ -346,27 +346,27 @@ func (f *epochElasticClient) GetTickIntervals(_ context.Context, beforeEpoch uin
 }
 
 func TestStatusService_GetTickIntervals_givenEpochChange_thenPreviousEpochIsNotMissing(t *testing.T) {
-	tickIntervalsCache := createTickIntervalsCache()
-	defer tickIntervalsCache.Stop()
+	tickIntervalsCache := ttlcache.New[string, []*domain.TickInterval](ttlcache.WithTTL[string, []*domain.TickInterval](time.Hour))
 
 	statusProvider := &FakeStatusProvider{
 		lastProcessedTick: 250,
-		sourceStatus:      &domain.Status{Epoch: 101, TickIntervals: []*domain.TickInterval{{Epoch: 101, From: 200, To: 250}}},
+		sourceStatus:      &domain.Status{Epoch: 101, TickIntervals: []*domain.TickInterval{{Epoch: 100, From: 100, To: 150}, {Epoch: 101, From: 200, To: 250}}},
 	}
-	elasticClient := &epochElasticClient{intervals: []*domain.TickInterval{
-		{Epoch: 100, From: 100, To: 150}, {Epoch: 101, From: 200, To: 260},
-	}}
+	elasticClient := &epochElasticClient{intervals: []*domain.TickInterval{{Epoch: 100, From: 100, To: 151}}}
 	statusService := NewStatusService(statusProvider, elasticClient, nil, tickIntervalsCache)
 
 	response, err := statusService.GetTickIntervals(context.Background())
 	require.NoError(t, err)
-	require.Len(t, response.Intervals, 2)
+	require.Len(t, response.Intervals, 2) // no duplicates
+	assert.Equal(t, 151, int(response.Intervals[0].LastTick))
 
+	// previous epoch is neither in elastic nor in the cache
 	statusProvider.lastProcessedTick = 301
-	statusProvider.sourceStatus = &domain.Status{Epoch: 102, TickIntervals: []*domain.TickInterval{{Epoch: 102, From: 300, To: 301}}}
+	statusProvider.sourceStatus = &domain.Status{Epoch: 102, TickIntervals: []*domain.TickInterval{{Epoch: 101, From: 200, To: 260}, {Epoch: 102, From: 300, To: 301}}}
 	response, err = statusService.GetTickIntervals(context.Background())
 	require.NoError(t, err)
 	require.Len(t, response.Intervals, 3)
 	assert.Equal(t, 101, int(response.Intervals[1].Epoch))
 	assert.Equal(t, 260, int(response.Intervals[1].LastTick))
+	assert.Equal(t, 102, int(response.Intervals[2].Epoch))
 }

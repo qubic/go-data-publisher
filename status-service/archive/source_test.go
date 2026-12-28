@@ -66,7 +66,7 @@ func setup() (*Source, *fakeTickClient, *fakeSearchClient, *clock) {
 		tickData: map[uint32]*elastic.TickData{},
 	}
 	c := &clock{time: time.Unix(1000, 0)}
-	source := NewSource(tickClient, searchClient, Config{EmptyTickDistance: 5, EmptyTickDelay: 2 * time.Second})
+	source := NewSource(tickClient, searchClient, nil, Config{EmptyTickDistance: 5, EmptyTickDelay: 2 * time.Second})
 	source.now = func() time.Time { return c.time }
 	return source, tickClient, searchClient, c
 }
@@ -79,6 +79,7 @@ func TestSource_GetStatus(t *testing.T) {
 	assert.Equal(t, &domain.Status{
 		Epoch: 101, Tick: 2010, InitialTick: 2000,
 		TickIntervals: []*domain.TickInterval{
+			{Epoch: 99, From: 1, To: 500},
 			{Epoch: 100, From: 1000, To: 1200},
 			{Epoch: 100, From: 1300, To: 1500},
 			{Epoch: 101, From: 2000, To: 2010},
@@ -89,11 +90,11 @@ func TestSource_GetStatus(t *testing.T) {
 	status, err = source.GetStatus(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, 2011, int(status.Tick))
-	assert.Equal(t, 2011, int(status.TickIntervals[2].To))
+	assert.Equal(t, 2011, int(status.TickIntervals[3].To))
 }
 
 func TestSource_GetStatus_givenErrors_thenError(t *testing.T) {
-	source, tickClient, searchClient, _ := setup()
+	source, tickClient, searchClient, c := setup()
 
 	tickClient.err = errors.New("redis down")
 	_, err := source.GetStatus(context.Background())
@@ -106,6 +107,9 @@ func TestSource_GetStatus_givenErrors_thenError(t *testing.T) {
 
 	delete(searchClient.firstTicks, 101)
 	_, err = source.GetStatus(context.Background())
+	require.ErrorIs(t, err, domain.ErrTickNotReady) // expected for some seconds
+	c.advance(epochChangeTimeout)
+	_, err = source.GetStatus(context.Background())
 	require.ErrorIs(t, err, elastic.ErrNoComputors)
 
 	searchClient.firstTicks[101] = 2000
@@ -113,37 +117,107 @@ func TestSource_GetStatus_givenErrors_thenError(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestSource_GetStatus_givenNewEpoch_thenWaitForPreviousIntervals(t *testing.T) {
-	source, tickClient, searchClient, c := setup()
-	_, err := source.GetStatus(context.Background())
-	require.NoError(t, err)
-
+func startNewEpoch(tickClient *fakeTickClient, searchClient *fakeSearchClient) {
 	tickClient.highest = domain.HighestTick{Epoch: 102, TickNumber: 3003}
 	searchClient.firstTicks[102] = 3000
-	_, err = source.GetStatus(context.Background())
-	require.ErrorContains(t, err, "not available yet")
-
-	c.advance(15 * time.Second)
-	searchClient.intervals = append(searchClient.intervals, &domain.TickInterval{Epoch: 101, From: 2000, To: 2050})
-	status, err := source.GetStatus(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, []*domain.TickInterval{
-		{Epoch: 101, From: 2000, To: 2050},
-		{Epoch: 102, From: 3000, To: 3003},
-	}, status.TickIntervals)
 }
 
-func TestSource_GetStatus_givenMissingPreviousIntervals_thenContinueAfterTimeout(t *testing.T) {
-	source, _, searchClient, c := setup()
+func intervalsOf(status *domain.Status, epoch uint32) []domain.TickInterval {
+	var result []domain.TickInterval
+	for _, interval := range status.TickIntervals {
+		if interval.Epoch == epoch {
+			result = append(result, *interval)
+		}
+	}
+	return result
+}
+
+func TestSource_GetStatus_givenNewEpoch_thenWaitForCompleteIntervals(t *testing.T) {
+	ctx := context.Background()
+	source, tickClient, searchClient, c := setup()
+	_, err := source.GetStatus(ctx)
+	require.NoError(t, err)
+
+	startNewEpoch(tickClient, searchClient)
+	_, err = source.GetStatus(ctx)
+	require.ErrorIs(t, err, domain.ErrTickNotReady)
+
+	// first part only. we have already seen tick 2010
+	searchClient.intervals = append(searchClient.intervals, &domain.TickInterval{Epoch: 101, From: 2000, To: 2005})
+	_, err = source.GetStatus(ctx)
+	require.ErrorIs(t, err, domain.ErrTickNotReady)
+
+	c.advance(15 * time.Second)
+	searchClient.intervals = append(searchClient.intervals, &domain.TickInterval{Epoch: 101, From: 2008, To: 2012})
+	status, err := source.GetStatus(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 102, int(status.Epoch))
+	assert.Equal(t, []domain.TickInterval{{Epoch: 101, From: 2000, To: 2005}, {Epoch: 101, From: 2008, To: 2012}}, intervalsOf(status, 101))
+	assert.Equal(t, []domain.TickInterval{{Epoch: 102, From: 3000, To: 3003}}, intervalsOf(status, 102))
+}
+
+func TestSource_GetStatus_givenMissingPreviousIntervals_thenContinueWithKnownIntervalAfterTimeout(t *testing.T) {
+	ctx := context.Background()
+	source, tickClient, searchClient, c := setup()
+	_, err := source.GetStatus(ctx)
+	require.NoError(t, err)
+
+	startNewEpoch(tickClient, searchClient)
+	_, err = source.GetStatus(ctx)
+	require.ErrorIs(t, err, domain.ErrTickNotReady)
+
+	c.advance(epochChangeTimeout)
+	status, err := source.GetStatus(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 102, int(status.Epoch))
+	assert.Equal(t, []domain.TickInterval{{Epoch: 101, From: 2000, To: 2010}}, intervalsOf(status, 101))
+
+	// still missing after refresh
+	c.advance(intervalsRefreshInterval)
+	status, err = source.GetStatus(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []domain.TickInterval{{Epoch: 101, From: 2000, To: 2010}}, intervalsOf(status, 101))
+
+	// replaced as soon as the final interval arrives
+	searchClient.intervals = append(searchClient.intervals, &domain.TickInterval{Epoch: 101, From: 2000, To: 2015})
+	c.advance(intervalsRefreshInterval)
+	status, err = source.GetStatus(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []domain.TickInterval{{Epoch: 101, From: 2000, To: 2015}}, intervalsOf(status, 101))
+}
+
+func TestSource_GetStatus_givenRestartDuringEpochChange_thenUseStoredStatus(t *testing.T) {
+	ctx := context.Background()
+	source, tickClient, searchClient, c := setup()
+	source.known = &domain.Status{Epoch: 101, Tick: 2010, InitialTick: 2000, TickIntervals: []*domain.TickInterval{{Epoch: 101, From: 2000, To: 2010}}}
+	startNewEpoch(tickClient, searchClient)
+
+	_, err := source.GetStatus(ctx)
+	require.ErrorIs(t, err, domain.ErrTickNotReady)
+	c.advance(epochChangeTimeout)
+	status, err := source.GetStatus(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []domain.TickInterval{{Epoch: 101, From: 2000, To: 2010}}, intervalsOf(status, 101))
+}
+
+func TestSource_GetStatus_givenFirstStartAndMissingPreviousIntervals_thenDoNotWait(t *testing.T) {
+	source, _, searchClient, _ := setup()
 	searchClient.intervals = searchClient.intervals[:1]
-
-	_, err := source.GetStatus(context.Background())
-	require.Error(t, err)
-
-	c.advance(previousEpochTimeout)
 	status, err := source.GetStatus(context.Background())
 	require.NoError(t, err)
-	assert.Equal(t, []*domain.TickInterval{{Epoch: 101, From: 2000, To: 2010}}, status.TickIntervals)
+	assert.Equal(t, []domain.TickInterval{{Epoch: 101, From: 2000, To: 2010}}, intervalsOf(status, 101))
+}
+
+func TestSource_GetStatus_givenRefreshError_thenKeepIntervals(t *testing.T) {
+	source, _, searchClient, c := setup()
+	expected, err := source.GetStatus(context.Background())
+	require.NoError(t, err)
+
+	searchClient.err = errors.New("elastic down")
+	c.advance(intervalsRefreshInterval)
+	status, err := source.GetStatus(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, expected, status)
 }
 
 func TestSource_GetTickData_givenData_thenReturnImmediately(t *testing.T) {

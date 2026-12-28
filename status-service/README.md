@@ -43,15 +43,18 @@ elasticsearch. Redis needs to belong to the elasticsearch cluster that is used b
 - **Empty ticks** are not stored in elasticsearch. A tick without tick data counts as empty, if tick data was ingested at
   least `SYNC_EMPTY_TICK_DELAY` ago for a tick that is `SYNC_EMPTY_TICK_DISTANCE` or more ticks ahead. The distance must
   not be smaller than the number of workers of any tick data publisher (they publish that many ticks in random order) and
-  the delay needs to be larger than the refresh interval of the index.
-- **Epoch change**: the new epoch starts as soon as the tick intervals of the previous epoch are stored (waits up to 5
-  minutes).
+  the delay needs to be clearly larger than the refresh interval of the index. This relies on publishers not leaving out
+  ticks. If a publisher or archiver is set to a later start tick while the others are behind, then the ticks in between
+  can be reported as empty until their data arrives.
+- **Epoch change**: the new epoch starts as soon as the final tick intervals of the previous epoch are stored. After 5
+  minutes the service continues with the last known interval of the previous epoch and replaces it later.
+- **Outdated redis data** (for example after a failover) is ignored until it catches up with the last processed tick.
 - **Several tick intervals per epoch**: if the network skips ticks within the current epoch, then the skipped ticks are
   reported as empty until the epoch is over and its final tick intervals are stored.
-- **First start**: without stored tick the service starts at the latest tick. Use `SYNC_START_TICK` to start earlier.
+- **First start**: without stored tick the service starts up to 1000 ticks before the latest tick. Use `SYNC_START_TICK` to start earlier.
 
 ### Archiver check
 
 With source `redis` set `SYNC_ARCHIVER_CHECK=true` on machines with an archiver to compare the archiver data to
-elasticsearch. The check has its own progress and does not influence the status. Metrics:
+elasticsearch. The check has its own progress and does not influence the status. Mismatches are only logged and counted. Metrics:
 `archiver_check_archiver_tick`, `archiver_check_last_checked_tick` and `archiver_check_errors_gauge`.

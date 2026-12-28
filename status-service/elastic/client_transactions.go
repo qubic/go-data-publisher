@@ -15,6 +15,7 @@ func (c *Client) GetTransactionHashes(ctx context.Context, tickNumber uint32) ([
 		c.esClient.Search.WithSize(4096),
 		c.esClient.Search.WithSource("false"), // ID (== hash) is enough for us
 		c.esClient.Search.WithIndex(c.transactionsIndex),
+		c.esClient.Search.WithAllowPartialSearchResults(false),
 		c.esClient.Search.WithBody(strings.NewReader(fmt.Sprintf(tickNumberQuery, tickNumber))),
 	)
 	if err != nil {

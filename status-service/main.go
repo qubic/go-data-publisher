@@ -102,7 +102,7 @@ func run() error {
 			StatusSource           string        `conf:"default:archiver"` // archiver or redis
 			ArchiverCheck          bool          `conf:"default:false"`    // compare archiver to elastic without affecting the status (only for source redis)
 			EmptyTickDistance      uint32        `conf:"default:16"`       // must be >= number of workers of the tick data publishers
-			EmptyTickDelay         time.Duration `conf:"default:2s"`       // must be > refresh interval of the elastic indices
+			EmptyTickDelay         time.Duration `conf:"default:5s"`       // must be > refresh interval of the elastic indices
 		}
 	}
 
@@ -183,6 +183,11 @@ func run() error {
 		VerifyFullTickData: cfg.Sync.VerifyFullTickData,
 	}
 
+	syncEnabled := cfg.Sync.Transactions || cfg.Sync.TickData
+	if !syncEnabled {
+		log.Println("[WARN] main: sync disabled")
+	}
+
 	switch cfg.Sync.StatusSource {
 	case statusSourceArchiver:
 		cl, err := createArchiverClient(cfg.Archiver.Host, cfg.Archiver.Legacy)
@@ -190,11 +195,9 @@ func run() error {
 			return fmt.Errorf("creating archiver client: %w", err)
 		}
 		processor := sync.NewTickProcessor(cl, elasticClient, store, m, processorConfig)
-		if cfg.Sync.Transactions || cfg.Sync.TickData {
+		if syncEnabled {
 			go processor.Synchronize()
 			log.Println("main: starting to process")
-		} else {
-			log.Println("[WARN] main: sync disabled")
 		}
 
 	case statusSourceRedis:
@@ -208,7 +211,7 @@ func run() error {
 		})
 		defer ticksClient.Close()
 
-		if cfg.Sync.ArchiverCheck {
+		if cfg.Sync.ArchiverCheck && syncEnabled {
 			cl, err := createArchiverClient(cfg.Archiver.Host, cfg.Archiver.Legacy)
 			if err != nil {
 				return fmt.Errorf("creating archiver client: %w", err)
@@ -219,12 +222,18 @@ func run() error {
 			}
 			checkConfig := processorConfig
 			checkConfig.Name = "archiver-check"
+			checkConfig.StartAtLatest = true
 			checkMetrics := metrics.NewArchiverCheckMetrics(cfg.Sync.MetricsNamespace)
 			go sync.NewTickProcessor(cl, elasticClient, checkStore, checkMetrics, checkConfig).Synchronize()
 			log.Println("main: starting archiver check")
 		}
 
-		source := archive.NewSource(ticksClient, elasticClient.WithComputors(cfg.Elastic.ComputorsIndex), archive.Config{
+		lastStatus, err := store.GetSourceStatus()
+		if err != nil {
+			log.Printf("main: no stored status: %v", err)
+			lastStatus = nil
+		}
+		source := archive.NewSource(ticksClient, elasticClient.WithComputors(cfg.Elastic.ComputorsIndex), lastStatus, archive.Config{
 			EmptyTickDistance: cfg.Sync.EmptyTickDistance,
 			EmptyTickDelay:    cfg.Sync.EmptyTickDelay,
 		})
@@ -232,8 +241,10 @@ func run() error {
 		processorConfig.SyncTransactions = true
 		processorConfig.SyncTickData = false
 		processorConfig.StartAtLatest = true
-		go sync.NewTickProcessor(source, elasticClient, store, m, processorConfig).Synchronize()
-		log.Println("main: starting to process without archiver")
+		if syncEnabled {
+			go sync.NewTickProcessor(source, elasticClient, store, m, processorConfig).Synchronize()
+			log.Println("main: starting to process without archiver")
+		}
 
 	default:
 		return fmt.Errorf("unknown status source [%s]", cfg.Sync.StatusSource)
