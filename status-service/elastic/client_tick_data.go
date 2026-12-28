@@ -36,11 +36,13 @@ func (c *Client) minimalTickDataCall(ctx context.Context, tickNumber uint32) (*e
 		c.esClient.Search.WithIndex(c.tickDataIndex),
 		c.esClient.Search.WithBody(strings.NewReader(fmt.Sprintf(tickNumberQuery, tickNumber))),
 		c.esClient.Search.WithSource("epoch", "tickNumber", "signature"),
+		c.esClient.Search.WithAllowPartialSearchResults(false), // missing shards must not look like an empty tick
 	)
 }
 
 func (c *Client) fullTickDataCall(ctx context.Context, tickNumber uint32) (*esapi.Response, error) {
 	return c.esClient.Search(
+		c.esClient.Search.WithAllowPartialSearchResults(false), // missing shards must not look like an empty tick
 		c.esClient.Search.WithContext(ctx),
 		c.esClient.Search.WithIndex(c.tickDataIndex),
 		c.esClient.Search.WithBody(strings.NewReader(fmt.Sprintf(tickNumberQuery, tickNumber))),

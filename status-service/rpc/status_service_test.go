@@ -332,3 +332,41 @@ func createArchiverStatusCache() *ttlcache.Cache[string, *protobuf.GetArchiverSt
 	go archiverStatusCache.Start()
 	return archiverStatusCache
 }
+
+type epochElasticClient struct{ intervals []*domain.TickInterval }
+
+func (f *epochElasticClient) GetTickIntervals(_ context.Context, beforeEpoch uint32) ([]*domain.TickInterval, error) {
+	var result []*domain.TickInterval
+	for _, interval := range f.intervals {
+		if interval.Epoch < beforeEpoch {
+			result = append(result, interval)
+		}
+	}
+	return result, nil
+}
+
+func TestStatusService_GetTickIntervals_givenEpochChange_thenPreviousEpochIsNotMissing(t *testing.T) {
+	tickIntervalsCache := createTickIntervalsCache()
+	defer tickIntervalsCache.Stop()
+
+	statusProvider := &FakeStatusProvider{
+		lastProcessedTick: 250,
+		sourceStatus:      &domain.Status{Epoch: 101, TickIntervals: []*domain.TickInterval{{Epoch: 101, From: 200, To: 250}}},
+	}
+	elasticClient := &epochElasticClient{intervals: []*domain.TickInterval{
+		{Epoch: 100, From: 100, To: 150}, {Epoch: 101, From: 200, To: 260},
+	}}
+	statusService := NewStatusService(statusProvider, elasticClient, nil, tickIntervalsCache)
+
+	response, err := statusService.GetTickIntervals(context.Background())
+	require.NoError(t, err)
+	require.Len(t, response.Intervals, 2)
+
+	statusProvider.lastProcessedTick = 301
+	statusProvider.sourceStatus = &domain.Status{Epoch: 102, TickIntervals: []*domain.TickInterval{{Epoch: 102, From: 300, To: 301}}}
+	response, err = statusService.GetTickIntervals(context.Background())
+	require.NoError(t, err)
+	require.Len(t, response.Intervals, 3)
+	assert.Equal(t, 101, int(response.Intervals[1].Epoch))
+	assert.Equal(t, 260, int(response.Intervals[1].LastTick))
+}

@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -11,7 +12,6 @@ import (
 
 	"github.com/qubic/go-data-publisher/status-service/domain"
 	"github.com/qubic/go-data-publisher/status-service/elastic"
-	"github.com/qubic/go-data-publisher/status-service/metrics"
 	"github.com/qubic/go-data-publisher/status-service/util"
 	"golang.org/x/sync/errgroup"
 )
@@ -33,16 +33,24 @@ type DataStore interface {
 	SetLastProcessedTick(tick uint32) error
 	SetProcessingEpoch(epoch uint32) error
 	SetCurrentIntervalInitialTick(tickNumber uint32) error
-	GetCurrentIntervalInitialTick() (uint32, error)
 	SetSourceStatus(status *domain.Status) error
 	AddSkippedErroneousTick(tick uint32) error
 }
 
+type Metrics interface {
+	SetSourceTick(epoch uint32, tick uint32)
+	SetProcessedTransactionsTick(epoch uint32, tick uint32)
+	SetError(count uint)
+}
+
 type TickProcessor struct {
+	name               string
 	archiveClient      ArchiveClient
 	searchClient       SearchClient
 	dataStore          DataStore
-	processingMetrics  *metrics.Metrics
+	processingMetrics  Metrics
+	startAtLatest      bool
+	startTick          uint32 // only set, if there is no last processed tick
 	syncTransactions   bool
 	syncTickData       bool
 	skipErroneousTicks bool
@@ -53,6 +61,8 @@ type TickProcessor struct {
 }
 
 type Config struct {
+	Name               string // used for logging
+	StartAtLatest      bool   // start at the latest tick, if there is no last processed tick
 	SyncTransactions   bool
 	SyncTickData       bool
 	SkipTicks          bool
@@ -61,8 +71,10 @@ type Config struct {
 	ElasticQueryDelay  time.Duration
 }
 
-func NewTickProcessor(archiveClient ArchiveClient, elasticClient SearchClient, dataStore DataStore, m *metrics.Metrics, config Config) *TickProcessor {
+func NewTickProcessor(archiveClient ArchiveClient, elasticClient SearchClient, dataStore DataStore, m Metrics, config Config) *TickProcessor {
 	processor := TickProcessor{
+		name:               cmp.Or(config.Name, "status"),
+		startAtLatest:      config.StartAtLatest,
 		archiveClient:      archiveClient,
 		searchClient:       elasticClient,
 		dataStore:          dataStore,
@@ -85,7 +97,7 @@ func (p *TickProcessor) Synchronize() {
 			p.resetErrorCount()
 		} else {
 			p.incrementErrorCount()
-			log.Printf("Check failed: %v", err)
+			log.Printf("[%s] Check failed: %v", p.name, err)
 		}
 	}
 }
@@ -94,7 +106,7 @@ func (p *TickProcessor) sync() error {
 	ctx := context.Background()
 	status, err := p.archiveClient.GetStatus(ctx)
 	if err != nil {
-		return fmt.Errorf("getting status from archiver: %w", err)
+		return fmt.Errorf("getting source status: %w", err)
 	}
 
 	err = p.dataStore.SetSourceStatus(removePreviousEpochs(status)) // store for rpc clients
@@ -111,6 +123,13 @@ func (p *TickProcessor) sync() error {
 	if err != nil {
 		return fmt.Errorf("get last processed tick: %w", err)
 	}
+	if tick == 0 && p.startAtLatest && status.Tick > 0 {
+		if p.startTick == 0 { // keep until it is processed. Otherwise, we could chase the latest tick forever.
+			p.startTick = status.Tick
+			log.Printf("[%s] No last processed tick. Starting at latest tick [%d].", p.name, p.startTick)
+		}
+		tick = p.startTick - 1
+	}
 
 	initial, start, end, epoch, err := calculateNextTickRange(tick, status.TickIntervals)
 	if err != nil {
@@ -120,13 +139,17 @@ func (p *TickProcessor) sync() error {
 
 	if start <= end && start > 0 && end > 0 && epoch > 0 {
 		if start == end {
-			log.Printf("Processing tick [%d].", start)
+			log.Printf("[%s] Processing tick [%d].", p.name, start)
 		} else {
-			log.Printf("Processing ticks from [%d] to [%d] for epoch [%d].", start, end, epoch)
+			log.Printf("[%s] Processing ticks from [%d] to [%d] for epoch [%d].", p.name, start, end, epoch)
 		}
 
 		// if start == end then process one tick
 		err = p.processTickRange(ctx, epoch, start, end, initial)
+		if errors.Is(err, domain.ErrTickNotReady) { // expected. try again later
+			log.Printf("[%s] Waiting: %v", p.name, err)
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("processing tick range: %w", err)
 		}
@@ -204,7 +227,7 @@ func (p *TickProcessor) processTick(ctx context.Context, tick uint32) error {
 	// query archiver for transactions
 	tickData, err := p.archiveClient.GetTickData(ctx, tick)
 	if err != nil {
-		return fmt.Errorf("get archiver transactions: %w", err)
+		return fmt.Errorf("getting source tick data: %w", err)
 	}
 
 	// we have some invalid empty ticks in epoch 154. We can safely ignore them.
@@ -321,10 +344,10 @@ func (p *TickProcessor) verifyTickTransactions(ctx context.Context, tick uint32,
 	if len(difference) > 0 { // transactions do not match
 		if p.skipErroneousTicks { // verbose log only if we skip ticks
 			log.Printf("Transaction mismatch for tick [%d].", tick)
-			log.Printf("Archiver: %v", tickData)
+			log.Printf("Source: %v", tickData)
 			log.Printf("Elastic: %v", elasticTransactions)
 		} else {
-			log.Printf("Transaction mismatch for tick [%d]. Count: archiver [%d], elastic [%d].",
+			log.Printf("Transaction mismatch for tick [%d]. Count: source [%d], elastic [%d].",
 				tick, len(archiverTransactions), len(elasticTransactions))
 		}
 		return false, nil // return mismatch

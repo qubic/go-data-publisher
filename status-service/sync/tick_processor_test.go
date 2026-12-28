@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"testing"
 
 	"github.com/qubic/go-data-publisher/status-service/domain"
@@ -559,4 +560,58 @@ func TestProcessor_Sync_GivenNewEpoch_ThenSetStatus(t *testing.T) {
 	}
 
 	assert.Equal(t, lastEpochStatus, dataStore.status) // status stored
+}
+
+type notReadyArchiveClient struct {
+	FakeArchiveClient
+	notReadyTick uint32
+}
+
+func (f *notReadyArchiveClient) GetTickData(ctx context.Context, tickNumber uint32) (*domain.TickData, error) {
+	if tickNumber == f.notReadyTick {
+		return nil, fmt.Errorf("tick [%d]: %w", tickNumber, domain.ErrTickNotReady)
+	}
+	return f.FakeArchiveClient.GetTickData(ctx, tickNumber)
+}
+
+func TestProcessor_Sync_GivenTickNotReady_ThenWaitWithoutError(t *testing.T) {
+	archiveClient := &notReadyArchiveClient{notReadyTick: 500}
+	dataStore := &FakeDataStore{}
+	processor := NewTickProcessor(archiveClient, &FakeElasticClient{}, dataStore, m, Config{SyncTransactions: true})
+
+	require.NoError(t, processor.sync())
+	assert.Equal(t, 499, int(dataStore.tick))
+
+	archiveClient.notReadyTick = 0
+	require.NoError(t, processor.sync())
+	assert.Equal(t, 1000, int(dataStore.tick))
+}
+
+func TestProcessor_Sync_GivenStartAtLatest_ThenSkipHistory(t *testing.T) {
+	archiveClient := &notReadyArchiveClient{notReadyTick: 12345}
+	dataStore := &FakeDataStore{}
+	processor := NewTickProcessor(archiveClient, &FakeElasticClient{}, dataStore, m, Config{
+		SyncTransactions: true,
+		StartAtLatest:    true,
+	})
+
+	require.NoError(t, processor.sync())
+	assert.Zero(t, dataStore.tick)
+	assert.Equal(t, 12345, int(processor.startTick))
+
+	archiveClient.notReadyTick = 0
+	require.NoError(t, processor.sync())
+	assert.Equal(t, 12345, int(dataStore.tick))
+	assert.Equal(t, 123, int(dataStore.epoch))
+	assert.Equal(t, 10000, int(dataStore.initialTick))
+}
+
+func TestProcessor_Sync_GivenStartAtLatestAndLastProcessedTick_ThenContinue(t *testing.T) {
+	dataStore := &FakeDataStore{tick: 900}
+	processor := NewTickProcessor(&FakeArchiveClient{}, &FakeElasticClient{}, dataStore, m, Config{
+		SyncTransactions: true,
+		StartAtLatest:    true,
+	})
+	require.NoError(t, processor.sync())
+	assert.Equal(t, 1000, int(dataStore.tick))
 }

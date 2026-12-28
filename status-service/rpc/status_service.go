@@ -144,14 +144,16 @@ func (s *StatusService) getElasticIntervals(ctx context.Context, beforeEpoch uin
 	s.tickIntervalLock.Lock() // lock so that we do not get multiple threads inside the `if`
 	defer s.tickIntervalLock.Unlock()
 
-	item := s.tickIntervalsCache.Get(tickIntervalsKey)
+	// use epoch in key because the intervals of the previous epoch need to be available immediately on epoch change
+	key := fmt.Sprintf("%s_%d", tickIntervalsKey, beforeEpoch)
+	item := s.tickIntervalsCache.Get(key)
 	if item == nil {
 		start := time.Now()
 		elasticIntervals, err := s.elastic.GetTickIntervals(ctx, beforeEpoch)
 		if err != nil {
 			return nil, fmt.Errorf("getting elastic intervals: %w", err)
 		}
-		s.tickIntervalsCache.Set(tickIntervalsKey, elasticIntervals, ttlcache.DefaultTTL)
+		s.tickIntervalsCache.Set(key, elasticIntervals, ttlcache.DefaultTTL)
 		log.Printf("Updated intervals cache. Took %d ms.", time.Since(start).Milliseconds())
 		return elasticIntervals, nil
 	}
