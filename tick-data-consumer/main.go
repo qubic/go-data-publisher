@@ -21,7 +21,9 @@ import (
 	"github.com/qubic/tick-data-consumer/elastic"
 	"github.com/qubic/tick-data-consumer/kafka"
 	"github.com/qubic/tick-data-consumer/metrics"
+	"github.com/qubic/tick-data-consumer/redis"
 	"github.com/qubic/tick-data-consumer/status"
+	goredis "github.com/redis/go-redis/v9"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/plugin/kprom"
 )
@@ -51,6 +53,16 @@ func run() error {
 			BootstrapServers []string `conf:"default:localhost:9092"`
 			ConsumeTopic     string   `conf:"default:qubic-tick-data"`
 			ConsumerGroup    string   `conf:"default:qubic-elastic"`
+		}
+		Redis struct {
+			Enabled           bool          `conf:"default:false"` // publish the highest ingested tick for the status service
+			MasterName        string        `conf:"default:elastic-redis"`
+			SentinelAddresses []string      `conf:"default:localhost:26379"`
+			SentinelPassword  string        `conf:"optional,mask"`
+			Password          string        `conf:"optional,mask"`
+			DB                int           `conf:"default:0"`
+			KeyName           string        `conf:"default:tick-data:highest"`
+			Timeout           time.Duration `conf:"default:2s"` // upper limit for blocking the ingestion
 		}
 		Sync struct {
 			MetricsPort      int    `conf:"default:9999"`
@@ -136,7 +148,22 @@ func run() error {
 	}
 	consumeMetrics := metrics.NewMetrics(cfg.Sync.MetricsNamespace)
 	consumer := kafka.NewClient(kcl, consumeMetrics)
-	processor := consume.NewTickProcessor(consumer, elasticClient, consumeMetrics)
+
+	var tickStore consume.TickStore
+	if cfg.Redis.Enabled {
+		redisClient := goredis.NewFailoverClient(&goredis.FailoverOptions{
+			MasterName:       cfg.Redis.MasterName,
+			SentinelAddrs:    cfg.Redis.SentinelAddresses,
+			SentinelPassword: cfg.Redis.SentinelPassword,
+			Password:         cfg.Redis.Password,
+			DB:               cfg.Redis.DB,
+		})
+		defer redisClient.Close()
+		tickStore = redis.NewTickStore(redisClient, cfg.Redis.KeyName, cfg.Redis.Timeout)
+	} else {
+		log.Println("main: Publishing highest tick to redis is disabled")
+	}
+	processor := consume.NewTickProcessor(consumer, elasticClient, tickStore, consumeMetrics)
 
 	procError := make(chan error, 1)
 	if cfg.Sync.Enabled {

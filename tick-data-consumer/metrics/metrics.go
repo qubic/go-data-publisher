@@ -12,6 +12,7 @@ type Metrics struct {
 	processedMessageCount prometheus.Counter
 	processedTicksCount   prometheus.Counter
 	processingEpochGauge  prometheus.Gauge
+	tickStoreErrorCount   prometheus.Counter
 }
 
 func NewMetrics(namespace string) *Metrics {
@@ -33,6 +34,10 @@ func NewMetrics(namespace string) *Metrics {
 			Name: fmt.Sprintf("%s_processed_message_count", namespace),
 			Help: "The total number of processed message records",
 		}),
+		tickStoreErrorCount: promauto.NewCounter(prometheus.CounterOpts{
+			Name: fmt.Sprintf("%s_tick_store_error_count", namespace),
+			Help: "The total number of failed updates of the highest tick in redis",
+		}),
 	}
 	return &m
 }
@@ -48,4 +53,8 @@ func (metrics *Metrics) AddProcessedTicks(count int) {
 
 func (metrics *Metrics) IncProcessedMessages() {
 	metrics.processedMessageCount.Inc()
+}
+
+func (metrics *Metrics) IncTickStoreErrors() {
+	metrics.tickStoreErrorCount.Inc()
 }

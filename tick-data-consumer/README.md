@@ -32,6 +32,14 @@ The following properties (with defaults) can be set:
 --broker-bootstrap-servers=localhost:9092
 --broker-consume-topic=qubic-tick-data
 --broker-consumer-group=qubic-elastic
+--redis-enabled=false
+--redis-master-name=elastic-redis
+--redis-sentinel-addresses=[localhost:26379]
+--redis-sentinel-password=
+--redis-password=
+--redis-db=0
+--redis-key-name=tick-data:highest
+--redis-timeout=2s
 --sync-metrics-port=9999
 --sync-metrics-namespace=qubic_kafka
 ```
@@ -80,6 +88,23 @@ Topic name consuming event kafka messages from.
 --broker-consumer-group=
 `
 Group name used for consuming messages.
+
+`
+--redis-enabled=
+`
+Publishes the highest tick that was ingested into elasticsearch to redis (hash with the fields `tickNumber` and `epoch`).
+The status service needs it to run without archiver. Use the redis that belongs to the elasticsearch cluster this
+consumer writes to. Redis errors are logged and counted (`..._tick_store_error_count`) but do not stop the ingestion.
+
+`
+--redis-key-name=
+`
+Redis key of the highest tick. Needs to match the key that is configured in the status service.
+
+`
+--redis-timeout=
+`
+Maximum time a redis update can block the ingestion.
 
 `
 --sync-metrics-port=

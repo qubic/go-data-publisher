@@ -50,6 +50,20 @@ func (f *FakeElasticClient) BulkIndex(_ context.Context, data []*elastic.EsDocum
 	}
 }
 
+type FakeTickStore struct {
+	err   error
+	epoch uint32
+	tick  uint32
+	calls int
+}
+
+func (f *FakeTickStore) UpdateHighestTick(_ context.Context, epoch, tickNumber uint32) error {
+	f.calls++
+	f.epoch = epoch
+	f.tick = tickNumber
+	return f.err
+}
+
 var m = metrics.NewMetrics("test")
 
 func TestTickProcessor_consumeBatch_thenFetchSendCommit(t *testing.T) {
@@ -59,7 +73,7 @@ func TestTickProcessor_consumeBatch_thenFetchSendCommit(t *testing.T) {
 		},
 	}
 	elasticClient := &FakeElasticClient{}
-	processor := NewTickProcessor(kafkaClient, elasticClient, m)
+	processor := NewTickProcessor(kafkaClient, elasticClient, nil, m)
 
 	count, err := processor.consumeBatch(context.Background())
 	assert.NoError(t, err)
@@ -83,7 +97,7 @@ func TestTickProcessor_consumeBatch_givenEmptyTick_thenError(t *testing.T) {
 		},
 	}
 	elasticClient := &FakeElasticClient{}
-	processor := NewTickProcessor(kafkaClient, elasticClient, m)
+	processor := NewTickProcessor(kafkaClient, elasticClient, nil, m)
 
 	err := processor.Consume()
 	require.Error(t, err)
@@ -98,13 +112,59 @@ func TestTickProcessor_consumeBatch_givenErrorSending_thenErrorAndNoCommit(t *te
 	elasticClient := &FakeElasticClient{
 		err: errors.New("error"),
 	}
-	processor := NewTickProcessor(kafkaClient, elasticClient, m)
+	processor := NewTickProcessor(kafkaClient, elasticClient, nil, m)
 
 	_, err := processor.consumeBatch(context.Background())
 	assert.Error(t, err)
 	assert.Equal(t, 0, kafkaClient.commitCount)
 	assert.Equal(t, 1, kafkaClient.allowRebalanceCount) // do not lock partitioning logic
 	assert.Equal(t, 0, elasticClient.bulkIndexCount)
+}
+
+func TestTickProcessor_consumeBatch_thenPublishHighestTickOfBatch(t *testing.T) {
+	kafkaClient := &FakeKafkaClient{
+		tickDataList: []*domain.TickData{
+			{Epoch: 1, TickNumber: 1}, {Epoch: 2, TickNumber: 12}, {Epoch: 2, TickNumber: 11},
+		},
+	}
+	tickStore := &FakeTickStore{}
+	processor := NewTickProcessor(kafkaClient, &FakeElasticClient{}, tickStore, m)
+
+	_, err := processor.consumeBatch(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 12, int(tickStore.tick))
+	assert.Equal(t, 2, int(tickStore.epoch))
+}
+
+func TestTickProcessor_consumeBatch_givenNoTicks_thenDoNotPublish(t *testing.T) {
+	tickStore := &FakeTickStore{}
+	processor := NewTickProcessor(&FakeKafkaClient{}, &FakeElasticClient{}, tickStore, m)
+
+	_, err := processor.consumeBatch(context.Background())
+	require.NoError(t, err)
+	assert.Zero(t, tickStore.calls)
+}
+
+func TestTickProcessor_consumeBatch_givenElasticError_thenDoNotPublish(t *testing.T) {
+	kafkaClient := &FakeKafkaClient{tickDataList: []*domain.TickData{{Epoch: 1, TickNumber: 1}}}
+	tickStore := &FakeTickStore{}
+	processor := NewTickProcessor(kafkaClient, &FakeElasticClient{err: errors.New("error")}, tickStore, m)
+
+	_, err := processor.consumeBatch(context.Background())
+	require.Error(t, err)
+	assert.Zero(t, tickStore.calls)
+}
+
+func TestTickProcessor_consumeBatch_givenTickStoreError_thenContinue(t *testing.T) {
+	kafkaClient := &FakeKafkaClient{tickDataList: []*domain.TickData{{Epoch: 1, TickNumber: 1}}}
+	tickStore := &FakeTickStore{err: errors.New("redis down")}
+	processor := NewTickProcessor(kafkaClient, &FakeElasticClient{}, tickStore, m)
+
+	count, err := processor.consumeBatch(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 1, count)
+	assert.Equal(t, 1, tickStore.calls)
+	assert.Equal(t, 1, kafkaClient.commitCount)
 }
 
 func TestTickProcessor_convertToDocument(t *testing.T) {
