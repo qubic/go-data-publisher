@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"sync"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/qubic/go-data-publisher/status-service/domain"
@@ -27,7 +28,8 @@ const initialTickOfCurrentTickRangeKey = "itoctrk"
 const lastProcessedLogTickKey = "lplt"
 
 type PebbleStore struct {
-	db *pebble.DB
+	db           *pebble.DB
+	skippedMutex sync.Mutex // skipped ticks are read, modified and written by parallel workers
 }
 
 func NewPebbleStore(storeDir string) (*PebbleStore, error) {
@@ -77,6 +79,9 @@ func (ps *PebbleStore) GetSourceStatus() (*domain.Status, error) {
 }
 
 func (ps *PebbleStore) AddSkippedErroneousTick(tick uint32) error {
+	ps.skippedMutex.Lock()
+	defer ps.skippedMutex.Unlock()
+
 	skippedTicks, err := ps.loadSkippedTicksSet()
 	if err != nil {
 		return fmt.Errorf("getting skipped ticks: %w", err)

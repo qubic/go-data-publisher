@@ -24,16 +24,23 @@ type ElasticClient interface {
 	BulkIndex(ctx context.Context, data []*elastic.EsDocument) error
 }
 
+// TickStore receives the highest tick that is available in elastic.
+type TickStore interface {
+	UpdateHighestTick(ctx context.Context, epoch, tickNumber uint32) error
+}
+
 type TickProcessor struct {
 	kafkaClient    KafkaClient
 	elasticClient  ElasticClient
+	tickStore      TickStore // optional
 	consumeMetrics *metrics.Metrics
 }
 
-func NewTickProcessor(kafkaClient KafkaClient, elasticClient ElasticClient, metrics *metrics.Metrics) *TickProcessor {
+func NewTickProcessor(kafkaClient KafkaClient, elasticClient ElasticClient, tickStore TickStore, metrics *metrics.Metrics) *TickProcessor {
 	return &TickProcessor{
 		kafkaClient:    kafkaClient,
 		elasticClient:  elasticClient,
+		tickStore:      tickStore,
 		consumeMetrics: metrics,
 	}
 }
@@ -72,7 +79,28 @@ func (p *TickProcessor) consumeBatch(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("committing batch: %w", err)
 	}
+
+	p.publishHighestTick(ctx, tickDataList)
 	return len(tickDataList), nil
+}
+
+// publishHighestTick only logs errors because ingestion must not depend on redis. The next batch contains a higher
+// tick and repairs a missed update.
+func (p *TickProcessor) publishHighestTick(ctx context.Context, tickDataList []*domain.TickData) {
+	if p.tickStore == nil || len(tickDataList) == 0 {
+		return
+	}
+	highest := tickDataList[0]
+	for _, tickData := range tickDataList {
+		if tickData.TickNumber > highest.TickNumber {
+			highest = tickData
+		}
+	}
+	err := p.tickStore.UpdateHighestTick(ctx, highest.Epoch, highest.TickNumber)
+	if err != nil {
+		p.consumeMetrics.IncTickStoreErrors()
+		log.Printf("[ERROR] publishing highest tick: %v", err)
+	}
 }
 
 func (p *TickProcessor) sendToElastic(ctx context.Context, tickDataList []*domain.TickData) error {

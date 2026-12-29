@@ -14,6 +14,7 @@ import (
 	"github.com/elastic/go-elasticsearch/v8"
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/qubic/go-data-publisher/status-service/archive"
 	"github.com/qubic/go-data-publisher/status-service/archiverv1"
 	"github.com/qubic/go-data-publisher/status-service/archiverv2"
 	"github.com/qubic/go-data-publisher/status-service/db"
@@ -28,6 +29,11 @@ import (
 
 const envPrefix = "QUBIC_STATUS_SERVICE"
 
+const (
+	statusSourceArchiver = "archiver"
+	statusSourceRedis    = "redis"
+)
+
 func main() {
 	if err := run(); err != nil {
 		log.Fatalf("main: exited with error: %s", err.Error())
@@ -38,7 +44,7 @@ func run() error {
 	log.SetOutput(os.Stdout) // default is stderr
 
 	var cfg struct {
-		Archiver struct {
+		Archiver struct { // only needed with status source `archiver` or if the archiver check is enabled
 			Host   string `conf:"default:localhost:8010"`
 			Legacy bool   `conf:"default:false"`
 		}
@@ -54,8 +60,17 @@ func run() error {
 			TransactionIndex   string        `conf:"default:qubic-transactions-alias"`
 			TickDataIndex      string        `conf:"default:qubic-tick-data-alias"`
 			TickIntervalsIndex string        `conf:"default:qubic-tick-intervals-alias"`
+			ComputorsIndex     string        `conf:"default:qubic-computors-alias"`
 			CertificatePath    string        `conf:"default:http_ca.crt"`
 			Delay              time.Duration `conf:"default:800ms"`
+		}
+		Redis struct { // only needed with status source `redis`
+			MasterName        string   `conf:"default:elastic-redis"`
+			SentinelAddresses []string `conf:"default:localhost:26379"`
+			SentinelPassword  string   `conf:"optional,mask"`
+			Password          string   `conf:"optional,mask"`
+			DB                int      `conf:"default:0"`
+			KeyName           string   `conf:"default:tick-data:highest"`
 		}
 		EventsElastic struct {
 			Addresses       []string      `conf:"default:https://localhost:9200"`
@@ -84,6 +99,10 @@ func run() error {
 			VerifyFullTickData     bool          `conf:"default:false"`
 			IntervalsCacheDuration time.Duration `conf:"default:1m"`
 			EventLogs              bool          `conf:"default:true"`
+			StatusSource           string        `conf:"default:archiver"` // archiver or redis
+			ArchiverCheck          bool          `conf:"default:false"`    // compare archiver to elastic without affecting the status (only for source redis)
+			EmptyTickDistance      uint32        `conf:"default:16"`       // must be >= number of workers of the tick data publishers
+			EmptyTickDelay         time.Duration `conf:"default:5s"`       // must be > refresh interval of the elastic indices
 		}
 	}
 
@@ -154,31 +173,81 @@ func run() error {
 	}
 	elasticClient := elastic.NewClient(esClient, cfg.Elastic.TransactionIndex, cfg.Elastic.TickDataIndex, cfg.Elastic.TickIntervalsIndex)
 
-	var cl sync.ArchiveClient
-	if cfg.Archiver.Legacy {
-		log.Printf("[WARN] legacy archiver client")
-		cl, err = archiverv1.NewClient(cfg.Archiver.Host)
-	} else {
-		cl, err = archiverv2.NewClient(cfg.Archiver.Host)
-	}
-	if err != nil {
-		return fmt.Errorf("creating archiver client: %w", err)
-	}
-
 	m := metrics.NewMetrics(cfg.Sync.MetricsNamespace)
-	processor := sync.NewTickProcessor(cl, elasticClient, store, m, sync.Config{
+	processorConfig := sync.Config{
 		SyncTransactions:   cfg.Sync.Transactions,
 		SyncTickData:       cfg.Sync.TickData,
 		SkipTicks:          cfg.Sync.SkipTicks,
 		NumMaxWorkers:      cfg.Sync.NumMaxWorkers,
 		ElasticQueryDelay:  cfg.Elastic.Delay,
 		VerifyFullTickData: cfg.Sync.VerifyFullTickData,
-	})
-	if cfg.Sync.Transactions || cfg.Sync.TickData {
-		go processor.Synchronize()
-		log.Println("main: starting to process")
-	} else {
+	}
+
+	syncEnabled := cfg.Sync.Transactions || cfg.Sync.TickData
+	if !syncEnabled {
 		log.Println("[WARN] main: sync disabled")
+	}
+
+	switch cfg.Sync.StatusSource {
+	case statusSourceArchiver:
+		cl, err := createArchiverClient(cfg.Archiver.Host, cfg.Archiver.Legacy)
+		if err != nil {
+			return fmt.Errorf("creating archiver client: %w", err)
+		}
+		processor := sync.NewTickProcessor(cl, elasticClient, store, m, processorConfig)
+		if syncEnabled {
+			go processor.Synchronize()
+			log.Println("main: starting to process")
+		}
+
+	case statusSourceRedis:
+		ticksClient := redis.NewTicksClient(redis.TicksClientCfg{
+			MasterName:        cfg.Redis.MasterName,
+			SentinelAddresses: cfg.Redis.SentinelAddresses,
+			SentinelPassword:  cfg.Redis.SentinelPassword,
+			Password:          cfg.Redis.Password,
+			Db:                cfg.Redis.DB,
+			HighestTickKey:    cfg.Redis.KeyName,
+		})
+		defer ticksClient.Close()
+
+		if cfg.Sync.ArchiverCheck && syncEnabled {
+			cl, err := createArchiverClient(cfg.Archiver.Host, cfg.Archiver.Legacy)
+			if err != nil {
+				return fmt.Errorf("creating archiver client: %w", err)
+			}
+			checkStore, err := db.NewArchiverCheckStore(store)
+			if err != nil {
+				return fmt.Errorf("creating archiver check store: %w", err)
+			}
+			checkConfig := processorConfig
+			checkConfig.Name = "archiver-check"
+			checkConfig.StartAtLatest = true
+			checkMetrics := metrics.NewArchiverCheckMetrics(cfg.Sync.MetricsNamespace)
+			go sync.NewTickProcessor(cl, elasticClient, checkStore, checkMetrics, checkConfig).Synchronize()
+			log.Println("main: starting archiver check")
+		}
+
+		lastStatus, err := store.GetSourceStatus()
+		if err != nil {
+			log.Printf("main: no stored status: %v", err)
+			lastStatus = nil
+		}
+		source := archive.NewSource(ticksClient, elasticClient.WithComputors(cfg.Elastic.ComputorsIndex), lastStatus, archive.Config{
+			EmptyTickDistance: cfg.Sync.EmptyTickDistance,
+			EmptyTickDelay:    cfg.Sync.EmptyTickDelay,
+		})
+		// the tick data comes from elastic. So there is only something to verify for the transactions.
+		processorConfig.SyncTransactions = true
+		processorConfig.SyncTickData = false
+		processorConfig.StartAtLatest = true
+		if syncEnabled {
+			go sync.NewTickProcessor(source, elasticClient, store, m, processorConfig).Synchronize()
+			log.Println("main: starting to process without archiver")
+		}
+
+	default:
+		return fmt.Errorf("unknown status source [%s]", cfg.Sync.StatusSource)
 	}
 
 	if cfg.Sync.EventLogs {
@@ -262,6 +331,14 @@ func run() error {
 			return fmt.Errorf("[ERROR] starting server endpoint(s).: %w", err)
 		}
 	}
+}
+
+func createArchiverClient(host string, legacy bool) (sync.ArchiveClient, error) {
+	if legacy {
+		log.Printf("[WARN] legacy archiver client")
+		return archiverv1.NewClient(host)
+	}
+	return archiverv2.NewClient(host)
 }
 
 func initializeLastProcessedTick(startTick uint32, store *db.PebbleStore) (uint32, error) {

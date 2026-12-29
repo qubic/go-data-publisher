@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"sync"
 	"time"
 
@@ -67,7 +68,7 @@ func (s *StatusService) GetSourceStatus() (*domain.Status, error) {
 
 func (s *StatusService) GetTickIntervals(ctx context.Context) (*protobuf.GetTickIntervalsResponse, error) {
 
-	// get archiver status (last epoch only)
+	// get source status (current and previous epoch only)
 	sourceStatus, err := s.database.GetSourceStatus() // load from db
 	if err != nil {
 		return nil, fmt.Errorf("getting source status: %w", err)
@@ -89,12 +90,20 @@ func (s *StatusService) GetTickIntervals(ctx context.Context) (*protobuf.GetTick
 		intervals = appendIfInRange(intervals, interval, lastProcessedTick)
 	}
 	for _, interval := range sourceStatus.TickIntervals {
+		// The previous epoch is only taken from the source as long as elastic (or the cache) doesn't contain it.
+		if interval.Epoch < sourceStatus.Epoch && containsEpoch(elasticIntervals, interval.Epoch) {
+			continue
+		}
 		intervals = appendIfInRange(intervals, interval, lastProcessedTick)
 	}
 
 	return &protobuf.GetTickIntervalsResponse{
 		Intervals: intervals,
 	}, nil
+}
+
+func containsEpoch(intervals []*domain.TickInterval, epoch uint32) bool {
+	return slices.ContainsFunc(intervals, func(i *domain.TickInterval) bool { return i.Epoch == epoch })
 }
 
 func appendIfInRange(intervals []*protobuf.TickInterval, interval *domain.TickInterval, endTick uint32) []*protobuf.TickInterval {

@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"testing"
 
 	"github.com/qubic/go-data-publisher/status-service/domain"
@@ -559,4 +560,108 @@ func TestProcessor_Sync_GivenNewEpoch_ThenSetStatus(t *testing.T) {
 	}
 
 	assert.Equal(t, lastEpochStatus, dataStore.status) // status stored
+}
+
+type notReadyArchiveClient struct {
+	FakeArchiveClient
+	notReadyTick uint32
+	status       *domain.Status
+	statusErr    error
+}
+
+func (f *notReadyArchiveClient) GetStatus(ctx context.Context) (*domain.Status, error) {
+	if f.status != nil || f.statusErr != nil {
+		return f.status, f.statusErr
+	}
+	return f.FakeArchiveClient.GetStatus(ctx)
+}
+
+func (f *notReadyArchiveClient) GetTickData(ctx context.Context, tickNumber uint32) (*domain.TickData, error) {
+	if tickNumber == f.notReadyTick {
+		return nil, fmt.Errorf("tick [%d]: %w", tickNumber, domain.ErrTickNotReady)
+	}
+	return f.FakeArchiveClient.GetTickData(ctx, tickNumber)
+}
+
+func TestProcessor_Sync_GivenTickNotReady_ThenWaitWithoutError(t *testing.T) {
+	archiveClient := &notReadyArchiveClient{notReadyTick: 500}
+	dataStore := &FakeDataStore{}
+	processor := NewTickProcessor(archiveClient, &FakeElasticClient{}, dataStore, m, Config{SyncTransactions: true})
+
+	require.NoError(t, processor.sync())
+	assert.Equal(t, 499, int(dataStore.tick))
+
+	archiveClient.notReadyTick = 0
+	require.NoError(t, processor.sync())
+	assert.Equal(t, 1000, int(dataStore.tick))
+}
+
+func TestProcessor_Sync_GivenStartAtLatest_ThenSkipHistory(t *testing.T) {
+	archiveClient := &notReadyArchiveClient{notReadyTick: 11345} // 1000 ticks before the latest tick
+	dataStore := &FakeDataStore{}
+	processor := NewTickProcessor(archiveClient, &FakeElasticClient{}, dataStore, m, Config{
+		SyncTransactions: true,
+		StartAtLatest:    true,
+	})
+
+	require.NoError(t, processor.sync())
+	assert.Zero(t, dataStore.tick)
+	assert.Equal(t, 11345, int(processor.startTick))
+
+	archiveClient.notReadyTick = 0
+	require.NoError(t, processor.sync())
+	assert.Equal(t, 12345, int(dataStore.tick))
+	assert.Equal(t, 123, int(dataStore.epoch))
+	assert.Equal(t, 10000, int(dataStore.initialTick))
+}
+
+func TestProcessor_Sync_GivenStartAtLatestAndLastProcessedTick_ThenContinue(t *testing.T) {
+	dataStore := &FakeDataStore{tick: 900}
+	processor := NewTickProcessor(&FakeArchiveClient{}, &FakeElasticClient{}, dataStore, m, Config{
+		SyncTransactions: true,
+		StartAtLatest:    true,
+	})
+	require.NoError(t, processor.sync())
+	assert.Equal(t, 1000, int(dataStore.tick))
+}
+
+func TestProcessor_Sync_GivenStartAtLatestInNewEpoch_ThenStartAtInitialTick(t *testing.T) {
+	archiveClient := &notReadyArchiveClient{status: &domain.Status{
+		Epoch: 101, Tick: 2010, InitialTick: 2000,
+		TickIntervals: []*domain.TickInterval{{Epoch: 100, From: 1000, To: 1500}, {Epoch: 101, From: 2000, To: 2010}},
+	}}
+	dataStore := &FakeDataStore{}
+	processor := NewTickProcessor(archiveClient, &FakeElasticClient{}, dataStore, m, Config{SyncTransactions: true, StartAtLatest: true})
+	require.NoError(t, processor.sync())
+	assert.Equal(t, 2000, int(processor.startTick))
+	assert.Equal(t, 2010, int(dataStore.tick))
+}
+
+func TestProcessor_Sync_GivenSourceBehind_ThenDoNotMoveStatusBackwards(t *testing.T) {
+	stored := &domain.Status{Epoch: 101, Tick: 2010}
+	dataStore := &FakeDataStore{tick: 2010, status: stored}
+	archiveClient := &notReadyArchiveClient{status: &domain.Status{
+		Epoch: 100, Tick: 1400, InitialTick: 1000, TickIntervals: []*domain.TickInterval{{Epoch: 100, From: 1000, To: 1400}},
+	}}
+	processor := NewTickProcessor(archiveClient, &FakeElasticClient{}, dataStore, m, Config{SyncTransactions: true})
+	require.NoError(t, processor.sync())
+	assert.Same(t, stored, dataStore.status)
+	assert.Equal(t, 2010, int(dataStore.tick))
+}
+
+func TestProcessor_Sync_GivenSourceNotReady_ThenWaitWithoutError(t *testing.T) {
+	archiveClient := &notReadyArchiveClient{statusErr: fmt.Errorf("new epoch: %w", domain.ErrTickNotReady)}
+	dataStore := &FakeDataStore{tick: 1}
+	processor := NewTickProcessor(archiveClient, &FakeElasticClient{}, dataStore, m, Config{SyncTransactions: true})
+	require.NoError(t, processor.sync())
+	assert.Nil(t, dataStore.status)
+}
+
+func TestProcessor_Sync_ThenStoreCurrentAndPreviousEpoch(t *testing.T) {
+	intervals := []*domain.TickInterval{{Epoch: 99, From: 1, To: 10}, {Epoch: 100, From: 20, To: 30}, {Epoch: 101, From: 40, To: 50}}
+	archiveClient := &notReadyArchiveClient{status: &domain.Status{Epoch: 101, Tick: 50, InitialTick: 40, TickIntervals: intervals}}
+	dataStore := &FakeDataStore{tick: 45}
+	processor := NewTickProcessor(archiveClient, &FakeElasticClient{}, dataStore, m, Config{SyncTransactions: true})
+	require.NoError(t, processor.sync())
+	assert.Equal(t, intervals[1:], dataStore.status.TickIntervals)
 }

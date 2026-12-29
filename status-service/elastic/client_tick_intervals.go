@@ -21,6 +21,7 @@ func (c *Client) GetTickIntervals(ctx context.Context, beforeEpoch uint32) ([]*d
 		c.esClient.Search.WithSize(1000),
 		c.esClient.Search.WithTrackTotalHits(false),
 		c.esClient.Search.WithIndex(c.intervalsIndex),
+		c.esClient.Search.WithAllowPartialSearchResults(false),
 		c.esClient.Search.WithBody(strings.NewReader(fmt.Sprintf(query, beforeEpoch))),
 		c.esClient.Search.WithPretty(),
 	)
